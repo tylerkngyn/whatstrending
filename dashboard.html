@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>What's Trending · English Wikipedia</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#202824;background:#fafbf9;font:16px/1.5 "Inter",system-ui,sans-serif}main{width:min(1040px,92%);margin:48px auto}header{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #cdd3cf;padding-bottom:14px}header strong{letter-spacing:-.04em}header span,small,p{color:#505e55}h1{font:normal clamp(40px,7vw,72px)/1.05 Georgia,serif;letter-spacing:-.055em;margin:40px 0 25px}
+form,.controls{display:flex;align-items:end;gap:14px;flex-wrap:wrap}label{font-size:14px;display:grid;gap:4px}input,select,button{font:inherit;padding:8px 12px;border:1px solid #aab4ac;border-radius:5px;background:white;color:inherit}button{background:#264d3c;color:white;border-color:#264d3c;cursor:pointer}button:disabled{opacity:.65}.controls{justify-content:space-between;align-items:center}h2{font:normal 30px Georgia,serif;margin:0}section{margin-top:32px;border-top:1px solid #cdd3cf;padding-top:24px}.scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;margin-top:18px;font-variant-numeric:tabular-nums}th,td{text-align:right;padding:12px 8px;border-bottom:1px solid #dce1dd;white-space:nowrap}th{color:#56645b;font-size:14px;font-weight:500}td:first-child,th:first-child{text-align:left;white-space:normal;min-width:180px}a{color:#24513c;text-decoration-thickness:1px;text-underline-offset:3px}.bar{background:#8da996;height:3px;margin-top:5px}#status{min-height:1.5em}small{font-size:14px}
+</style>
+<main><header><strong>What's Trending</strong><span>English Wikipedia</span></header>
+<h1>Daily traffic spikes</h1>
+<form id="filters"><label>Report date (UTC)<input type="date" id="day" required value="2025-01-01"></label><label>Top articles by traffic<input id="pool" value="20" required pattern="([1-9][0-9]*|all)" title="Positive number or all" size="12"></label><button id="load">Load report</button></form>
+<p id="status" role="status"></p><section id="results" hidden><div class="controls"><h2>Article rankings</h2><label>Rank by<select id="metric"><option value="by_multiplier">Biggest multiplier</option><option value="by_excess_views">Most extra views</option></select></label></div><p id="summary"></p>
+<div class="scroll"><table><thead><tr><th>Article</th><th>Daily views</th><th>28-day median</th><th>Multiplier</th><th>Extra views</th></tr></thead><tbody id="rows"></tbody></table></div><p id="empty" hidden>No articles qualified for this ranking.</p><small>Articles qualify at 3× their median and at least 1,000 extra views.</small></section></main>
+<script>
+const el=id=>document.getElementById(id);
+const number=new Intl.NumberFormat('en-US',{maximumFractionDigits:1});
+let report;
+function render(){
+ const relative=el('metric').value==='by_multiplier';
+ const list=report[el('metric').value];
+ const field=relative?'multiplier':'excess_views';
+ el('rows').replaceChildren();
+ for(const item of list){
+   const row=el('rows').insertRow();
+   const cell=row.insertCell();
+   const link=document.createElement('a');
+   link.href=item.url;link.textContent=item.article;cell.append(link);
+   for(const value of [item.views,item.baseline,item.multiplier,item.excess_views]){
+     const td=row.insertCell();td.textContent=value===null?'—':number.format(value);
+   }
+   row.cells[3].textContent+=item.multiplier===null?'':'×';
+   const bar=document.createElement('div');bar.className='bar';
+   bar.style.width=(100*item[field]/list[0][field])+'%';
+   row.cells[relative?3:4].append(bar);
+ }
+ el('empty').hidden=list.length>0;
+ el('summary').textContent=report.date+' · '+number.format(report.articles_scanned)+' titles scanned · '+number.format(report.traffic_pool)+' selected · '+number.format(list.length)+' ranked';
+}
+async function load(event){
+ event?.preventDefault();
+ el('load').disabled=true;el('results').hidden=true;
+ el('status').textContent='Loading report… New dates require a full scan. Selecting all may build 28 additional daily indexes.';
+ try{
+   const query=new URLSearchParams({date:el('day').value,limit:el('pool').value});
+   const res=await fetch('/api/report?'+query);
+   if(!res.ok)throw new Error(await res.text());
+   report=await res.json();render();el('results').hidden=false;el('status').textContent='';
+ }catch(error){el('status').textContent=error.message}
+ finally{el('load').disabled=false}
+}
+el('filters').addEventListener('submit',load);el('metric').addEventListener('change',render);load();
+</script></html>

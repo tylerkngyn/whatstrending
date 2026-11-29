@@ -21,3 +21,7 @@ A trend needs a complete 28-day history, at least three times the median, and at
 With a numeric limit, the CLI fetches one user-pageview history per candidate from the Analytics API. Use --bulk-history to build and reuse daily SQLite indexes instead. Use --limit all to evaluate every eligible candidate using bulk history. A cold all-article run downloads and processes 29 daily global dumps. Overlapping dates reuse complete indexes. An absent title/day is treated as missing history. The report includes the traffic pool, number of histories checked, and number excluded for incomplete history.
 
 [Wikimedia pageview dumps](https://dumps.wikimedia.org/other/pageview_complete/) · [Analytics API](https://doc.wikimedia.org/generated-data-platform/aqs/analytics-api/reference/page-views.html)
+
+## Web dashboard
+
+Run `python webapp.py` and open http://127.0.0.1:8765 in your browser. Choose a completed UTC date and a positive traffic limit (or `all` for bulk history). Reports are cached in memory and daily indexes are reused from disk.
