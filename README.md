@@ -1,27 +1,23 @@
 # whatstrending
 
-Find English Wikipedia articles getting unusually high traffic on a given day.
-
-## Run locally
-
-Use Python 3.10 or newer. No third-party packages are required.
+Scan the Wikimedia user-pageview dump for one UTC day and compare the busiest English Wikipedia articles with their previous 28 daily counts. Requires Python 3.10+.
 
 ```powershell
-python whatstrending.py --date 2025-01-01 --limit 20 --contact you@example.com
+python whatstrending.py --date 2025-01-01 --limit 100 --contact you@example.com
 ```
 
-Replace the contact value with your email or website so Wikimedia can identify the client. Dates are UTC. Omit the date to use two days ago.
+Set the contact to your email or website. The first run downloads the global daily compressed file, reads it through to the end, and caches an English-only SQLite index under ~/.cache/whatstrending. Use --cache to choose another directory. To import an existing daily user dump, pass --dump with its path and --date with its date.
 
-The CLI checks a subset of the day's most-viewed pages, fetches each article's user pageviews, and compares the target date with the median of the previous 28 days. Articles qualify at three times their baseline and at least 1,000 extra views. Results are JSON, sorted by extra views. Pages with incomplete history are skipped.
+## Candidate selection and rankings
 
-The candidate list comes from Wikimedia's top-pages feed, so spikes outside that list are invisible to this version. The CLI also skips the main page and titles containing a colon as a simple first-pass filter.
+The scan adds views across access methods for each English Wikipedia title with a recorded page ID. It excludes the main page and recognized non-article namespace prefixes. Ordinary titles containing colons are eligible. Namespace names and aliases come from current English Wikipedia site metadata. Historical titles are compared by name, so a rename can interrupt a baseline.
 
-[Wikimedia Analytics API](https://doc.wikimedia.org/generated-data-platform/aqs/analytics-api/reference/page-views.html)
+--limit N selects the N most-viewed eligible titles on the target day, breaking ties by title. The default is 20. There is no 1,000-article cap. Candidates below 1,000 target-day views cannot qualify and need no history lookup.
 
-## Planned expansion
+A trend needs a complete 28-day history, at least three times the median, and at least 1,000 extra views. JSON contains both rankings. by_multiplier orders by views divided by median, then by extra views. by_excess_views orders by views minus median. Title breaks remaining ties. Zero medians have a null multiplier and appear only in the excess ranking.
 
-1. Validate a Wikimedia bulk pageview source on a historical UTC day. Compare totals for sampled titles against the current all-access, user-only API counts before selecting the source. Use English Wikipedia article namespace metadata so titles containing colons can qualify.
-2. Backfill 29 complete days of article counts into a local analytical database, then ingest one new day per run. Track source completeness, handle title changes, and distinguish verified zero views from missing data. Make reruns replace a day atomically.
-3. Scan the full target day. The existing 1,000-extra-view rule safely excludes articles below 1,000 target-day views. Retain low-view days in the baseline history. Report coverage and exclusions for incomplete histories.
-4. Return every qualifying article with target-day views, baseline, excess views, and growth multiple. Keep excess views as the default ordering and offer an alternate ranking by multiple. Define ties deterministically, report zero-baseline growth separately, and apply output limits after scoring.
-5. Verify results against the baseline CLI on overlapping titles, check examples outside the top list, and measure backfill size and daily runtime before scheduling the job.
+## Historical data and full coverage
+
+With a numeric limit, the CLI fetches one user-pageview history per candidate from the Analytics API. Use --bulk-history to build and reuse daily SQLite indexes instead. Use --limit all to evaluate every eligible candidate using bulk history. A cold all-article run downloads and processes 29 daily global dumps. Overlapping dates reuse complete indexes. An absent title/day is treated as missing history. The report includes the traffic pool, number of histories checked, and number excluded for incomplete history.
+
+[Wikimedia pageview dumps](https://dumps.wikimedia.org/other/pageview_complete/) · [Analytics API](https://doc.wikimedia.org/generated-data-platform/aqs/analytics-api/reference/page-views.html)
