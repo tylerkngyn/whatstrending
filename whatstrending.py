@@ -3,7 +3,7 @@ import argparse
 import bz2
 import json
 import os
-import shutil
+from itertools import islice
 import sqlite3
 import tempfile
 from contextlib import closing
@@ -46,12 +46,14 @@ def article_rows(stream, prefixes):
         yield title, int(views), int(page_id != b"null")
 
 
-def daily_index(day, cache, agent, dump=None):
+def daily_index(day, cache, agent, dump=None, progress=None):
     """Publish a reusable SQLite index only after consuming the whole dump."""
     cache.mkdir(parents=True, exist_ok=True)
     index = cache / f"{day}-v2.sqlite"
     if index.exists() and dump is None:
         return index
+    if progress:
+        progress(f"Preparing {day}", 0, None, "articles")
     prefixes = namespace_prefixes(agent)
     with tempfile.TemporaryDirectory(dir=cache) as staging:
         folder = Path(staging)
@@ -59,12 +61,34 @@ def daily_index(day, cache, agent, dump=None):
             dump = folder / "daily.bz2"
             url = f"{DUMPS}/{day:%Y}/{day:%Y-%m}/pageviews-{day:%Y%m%d}-user.bz2"
             with request(url, agent) as response, dump.open("wb") as output:
-                shutil.copyfileobj(response, output)
+                total = int(response.headers.get("Content-Length", 0)) or None
+                received = 0
+                while block := response.read(1024 * 1024):
+                    output.write(block)
+                    received += len(block)
+                    if progress:
+                        progress(f"Downloading {day}", received, total, "bytes")
         database = folder / "daily.sqlite"
         with closing(sqlite3.connect(database)) as db, bz2.open(dump) as data:
             db.execute("CREATE TABLE traffic(title TEXT PRIMARY KEY, views INTEGER NOT NULL, identified INTEGER NOT NULL) WITHOUT ROWID")
-            db.executemany("INSERT INTO traffic VALUES (?, ?, ?) ON CONFLICT(title) DO UPDATE SET views=views+excluded.views, identified=max(identified,excluded.identified)",
-                           article_rows(data, prefixes))
+            upsert = ("INSERT INTO traffic VALUES (?, ?, ?) ON CONFLICT(title) DO UPDATE "
+                      "SET views=views+excluded.views, identified=max(identified,excluded.identified)")
+            rows = article_rows(data, prefixes)
+            if progress:
+                # Count each title once, including titles identified on a later access row.
+                db.execute("CREATE TEMP TABLE tally(n INTEGER)")
+                db.execute("INSERT INTO tally VALUES (0)")
+                db.execute("CREATE TEMP TRIGGER added AFTER INSERT ON traffic WHEN new.identified=1 "
+                           "BEGIN UPDATE tally SET n=n+1; END")
+                db.execute("CREATE TEMP TRIGGER identified AFTER UPDATE ON traffic "
+                           "WHEN old.identified=0 AND new.identified=1 BEGIN UPDATE tally SET n=n+1; END")
+                progress(f"Indexing {day}", 0, None, "articles")
+                while batch := list(islice(rows, 25000)):
+                    db.executemany(upsert, batch)
+                    loaded = db.execute("SELECT n FROM tally").fetchone()[0]
+                    progress(f"Indexing {day}", loaded, None, "articles")
+            else:
+                db.executemany(upsert, rows)
             db.execute("DELETE FROM traffic WHERE identified=0")
             if not db.execute("SELECT 1 FROM traffic LIMIT 1").fetchone():
                 raise ValueError("Dump contains no English Wikipedia articles")
@@ -87,8 +111,8 @@ def api_history(title, days, agent):
     return {item["timestamp"][:8]: item["views"] for item in items}
 
 
-def find_trends(target, limit, agent, cache, dump=None, bulk_history=False):
-    target_index = daily_index(target, cache, agent, dump)
+def find_trends(target, limit, agent, cache, dump=None, bulk_history=False, progress=None):
+    target_index = daily_index(target, cache, agent, dump, progress)
     days = [target - timedelta(days=i) for i in range(BASELINE_DAYS, 0, -1)]
     with closing(sqlite3.connect(target_index)) as db:
         scanned = db.execute("SELECT count(*) FROM traffic").fetchone()[0]
@@ -97,11 +121,15 @@ def find_trends(target, limit, agent, cache, dump=None, bulk_history=False):
     histories = {title: [] for title, _ in candidates}
     if bulk_history:
         for day in days:
-            with closing(sqlite3.connect(daily_index(day, cache, agent))) as db:
-                for title in histories:
+            with closing(sqlite3.connect(daily_index(day, cache, agent, progress=progress))) as db:
+                for position, title in enumerate(histories, 1):
                     row = db.execute("SELECT views FROM traffic WHERE title=?", (title,)).fetchone()
                     if row:
                         histories[title].append(row[0])
+                    if progress and (position % 1000 == 0 or position == len(histories)):
+                        progress(f"Loading history for {day}", position, len(histories), "articles")
+    if progress:
+        progress("Checking article histories", 0, len(candidates), "articles")
     results = []
     missing = 0
     for rank, (title, views) in enumerate(candidates, 1):
@@ -109,6 +137,8 @@ def find_trends(target, limit, agent, cache, dump=None, bulk_history=False):
         if not bulk_history:
             history = api_history(title, days, agent)
             counts = [history[f"{day:%Y%m%d}"] for day in days if f"{day:%Y%m%d}" in history]
+        if progress and (not bulk_history or rank % 1000 == 0 or rank == len(candidates)):
+            progress("Checking article histories", rank, len(candidates), "articles")
         if len(counts) != BASELINE_DAYS:
             missing += 1
             continue

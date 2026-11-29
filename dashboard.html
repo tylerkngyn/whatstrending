@@ -4,12 +4,13 @@
 <style>
 *{box-sizing:border-box}body{margin:0;color:#202824;background:#fafbf9;font:16px/1.5 "Inter",system-ui,sans-serif}main{width:min(1040px,92%);margin:48px auto}header{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #cdd3cf;padding-bottom:14px}header strong{letter-spacing:-.04em}header span,small,p{color:#505e55}h1{font:normal clamp(40px,7vw,72px)/1.05 Georgia,serif;letter-spacing:-.055em;margin:40px 0 25px}
 form,.controls{display:flex;align-items:end;gap:14px;flex-wrap:wrap}label{font-size:14px;display:grid;gap:4px}input,select,button{font:inherit;padding:8px 12px;border:1px solid #aab4ac;border-radius:5px;background:white;color:inherit}button{background:#264d3c;color:white;border-color:#264d3c;cursor:pointer}button:disabled{opacity:.65}.controls{justify-content:space-between;align-items:center}h2{font:normal 30px Georgia,serif;margin:0}section{margin-top:32px;border-top:1px solid #cdd3cf;padding-top:24px}.scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;margin-top:18px;font-variant-numeric:tabular-nums}th,td{text-align:right;padding:12px 8px;border-bottom:1px solid #dce1dd;white-space:nowrap}th{color:#56645b;font-size:14px;font-weight:500}td:first-child,th:first-child{text-align:left;white-space:normal;min-width:180px}a{color:#24513c;text-decoration-thickness:1px;text-underline-offset:3px}.bar{background:#8da996;height:3px;margin-top:5px}#status{min-height:1.5em}small{font-size:14px}
+progress{display:block;width:100%;height:9px;accent-color:#264d3c}progress[hidden],figure[hidden]{display:none}figure{margin:24px 0}figcaption{font-weight:600;margin-bottom:12px}.plotrow{display:grid;grid-template-columns:minmax(100px,2fr) minmax(80px,3fr) auto;align-items:center;gap:12px;margin:6px 0;font-size:14px}.track{background:#e5eae6}.fill{height:10px;background:#507763}.plotrow span:last-child{font-variant-numeric:tabular-nums}
 </style>
 <main><header><strong>What's Trending</strong><span>English Wikipedia</span></header>
 <h1>Daily traffic spikes</h1>
 <form id="filters"><label>Report date (UTC)<input type="date" id="day" required value="2025-01-01"></label><label>Top articles by traffic<input id="pool" value="20" required pattern="([1-9][0-9]*|all)" title="Positive number or all" size="12"></label><button id="load">Load report</button></form>
-<p id="status" role="status"></p><section id="results" hidden><div class="controls"><h2>Article rankings</h2><label>Rank by<select id="metric"><option value="by_multiplier">Biggest multiplier</option><option value="by_excess_views">Most extra views</option></select></label></div><p id="summary"></p>
-<div class="scroll"><table><thead><tr><th>Article</th><th>Daily views</th><th>28-day median</th><th>Multiplier</th><th>Extra views</th></tr></thead><tbody id="rows"></tbody></table></div><p id="empty" hidden>No articles qualified for this ranking.</p><small>Articles qualify at 3× their median and at least 1,000 extra views.</small></section></main>
+<p id="status" role="status"></p><progress id="progress" aria-label="Scan progress" hidden></progress><section id="results" hidden><div class="controls"><h2>Article rankings</h2><label>Rank by<select id="metric"><option value="by_multiplier">Biggest multiplier</option><option value="by_excess_views">Most extra views</option></select></label></div><p id="summary"></p>
+<figure id="figure"><figcaption id="caption"></figcaption><div id="plot"></div></figure><div class="scroll"><table><thead><tr><th>Article</th><th>Daily views</th><th>28-day median</th><th>Multiplier</th><th>Extra views</th></tr></thead><tbody id="rows"></tbody></table></div><p id="empty" hidden>No articles qualified for this ranking.</p><small>Articles qualify at 3× their median and at least 1,000 extra views.</small></section></main>
 <script>
 const el=id=>document.getElementById(id);
 const number=new Intl.NumberFormat('en-US',{maximumFractionDigits:1});
@@ -18,6 +19,26 @@ function render(){
  const relative=el('metric').value==='by_multiplier';
  const list=report[el('metric').value];
  const field=relative?'multiplier':'excess_views';
+ const leaders=list.slice(0,10);
+ el('figure').hidden=!leaders.length;
+ el('caption').textContent=relative?'Largest traffic multipliers':'Largest gains in views';
+ el('plot').replaceChildren();
+ for(const item of leaders){
+   const row=document.createElement('div');
+   row.className='plotrow';
+   const label=document.createElement('span');
+   label.textContent=item.article;
+   const track=document.createElement('div');
+   track.className='track';
+   const fill=document.createElement('div');
+   fill.className='fill';
+   fill.style.width=(100*item[field]/leaders[0][field])+'%';
+   track.append(fill);
+   const value=document.createElement('span');
+   value.textContent=number.format(item[field])+(relative?'×':'');
+   row.append(label,track,value);
+   el('plot').append(row);
+ }
  el('rows').replaceChildren();
  for(const item of list){
    const row=el('rows').insertRow();
@@ -35,17 +56,38 @@ function render(){
  el('empty').hidden=list.length>0;
  el('summary').textContent=report.date+' · '+number.format(report.articles_scanned)+' titles scanned · '+number.format(report.traffic_pool)+' selected · '+number.format(list.length)+' ranked';
 }
-async function load(event){
+function load(event){
  event?.preventDefault();
- el('load').disabled=true;el('results').hidden=true;
- el('status').textContent='Loading report… New dates require a full scan. Selecting all may build 28 additional daily indexes.';
- try{
-   const query=new URLSearchParams({date:el('day').value,limit:el('pool').value});
-   const res=await fetch('/api/report?'+query);
-   if(!res.ok)throw new Error(await res.text());
-   report=await res.json();render();el('results').hidden=false;el('status').textContent='';
- }catch(error){el('status').textContent=error.message}
- finally{el('load').disabled=false}
+ el('load').disabled=true;
+ el('results').hidden=true;
+ const bar=el('progress');
+ bar.hidden=false;
+ bar.removeAttribute('value');
+ el('status').textContent='Connecting to scanner…';
+ const query=new URLSearchParams({date:el('day').value,limit:el('pool').value});
+ const stream=new EventSource('/api/stream?'+query);
+ function finish(message){
+   stream.close();
+   bar.hidden=true;
+   el('load').disabled=false;
+   el('status').textContent=message;
+ }
+ stream.addEventListener('progress',event=>{
+   const {stage,count,total,unit}=JSON.parse(event.data);
+   const format=n=>unit==='bytes'?number.format(n/1048576):number.format(n);
+   const suffix=unit==='bytes'?'MiB':unit;
+   el('status').textContent=stage+' · '+format(count)+(total===null?'':' of '+format(total))+' '+suffix;
+   if(total>0){bar.max=total;bar.value=count}
+   else{bar.removeAttribute('value')}
+ });
+ stream.addEventListener('report',event=>{
+   report=JSON.parse(event.data);
+   render();
+   el('results').hidden=false;
+   finish('');
+ });
+ stream.addEventListener('failed',event=>finish(JSON.parse(event.data)));
+ stream.onerror=()=>finish('Report connection interrupted. Check the date and retry.');
 }
 el('filters').addEventListener('submit',load);el('metric').addEventListener('change',render);load();
 </script></html>
