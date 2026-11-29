@@ -1,11 +1,13 @@
-"""Serve the local What's Trending dashboard."""
+"""Serve the local WikiTrends dashboard."""
 import argparse
 import json
 from datetime import date, datetime, timezone
-from functools import lru_cache
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import sqlite3
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Lock, local
+from threading import Condition, Lock
 from time import monotonic
 from urllib.parse import parse_qs, urlsplit
 
@@ -13,15 +15,82 @@ from whatstrending import find_trends
 
 ROOT = Path(__file__).resolve().parent
 CACHE = Path.home() / ".cache" / "whatstrending"
-AGENT = "WhatsTrending/0.3 (https://github.com/tylerkngyn/whatstrending)"
-scan_lock = Lock()
-request_state = local()
+AGENT = "WikiTrends/0.3 (https://github.com/tylerkngyn/WikiTrends)"
+# Increment when rankings, eligibility, or output format changes.
+REPORT_VERSION = 1
+registry_lock = Lock()
+jobs = {}
+worker = ThreadPoolExecutor(max_workers=1)
 
 
-@lru_cache(maxsize=32)
-def report(day, limit):
-    return find_trends(day, limit, AGENT, CACHE, bulk_history=limit is None,
-                       progress=getattr(request_state, "progress", None))
+def database():
+    CACHE.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(CACHE / "reports.sqlite")
+    db.execute("CREATE TABLE IF NOT EXISTS reports(version INTEGER, day TEXT, pool TEXT, "
+               "body TEXT, PRIMARY KEY(version,day,pool))")
+    return db
+
+
+class Scan:
+    def __init__(self):
+        self.condition = Condition()
+        self.sequence = 0
+        self.event = ("progress", dict(stage="Waiting for scanner", count=0, total=None, unit="articles"))
+
+    def publish(self, event, payload):
+        with self.condition:
+            self.event = event, payload
+            self.sequence += 1
+            self.condition.notify_all()
+
+    def updates(self):
+        last = -1
+        while True:
+            with self.condition:
+                self.condition.wait_for(lambda: self.sequence != last)
+                last = self.sequence
+                event, payload = self.event
+            yield event, payload
+            if event != "progress":
+                return
+
+
+def build(scan, day, limit, key):
+    last_stage, last_time = None, 0
+    def progress(stage, count, total, unit):
+        nonlocal last_stage, last_time
+        now = monotonic()
+        if stage != last_stage or count == total or now - last_time >= 0.2:
+            scan.publish("progress", dict(stage=stage, count=count, total=total, unit=unit))
+            last_stage, last_time = stage, now
+
+    try:
+        result = find_trends(day, limit, AGENT, CACHE, bulk_history=limit is None, progress=progress)
+        with closing(database()) as db, db:
+            db.execute("INSERT OR REPLACE INTO reports VALUES (?,?,?,?)", (*key, json.dumps(result)))
+        scan.publish("report", result)
+    except Exception as error:
+        print(f"Scan failed for {day}: {error}", flush=True)
+        scan.publish("failed", "Could not load Wikimedia data. Check the date and retry.")
+    finally:
+        with registry_lock:
+            jobs.pop(key, None)
+
+
+def get_scan(day, limit):
+    key = REPORT_VERSION, day.isoformat(), str(limit or "all")
+    with registry_lock:
+        if key in jobs:
+            return jobs[key]
+        scan = Scan()
+        with closing(database()) as db:
+            row = db.execute("SELECT body FROM reports WHERE version=? AND day=? AND pool=?", key).fetchone()
+        if row:
+            scan.publish("report", json.loads(row[0]))
+        else:
+            jobs[key] = scan
+            worker.submit(build, scan, day, limit, key)
+        return scan
 
 
 class Dashboard(BaseHTTPRequestHandler):
@@ -36,6 +105,13 @@ class Dashboard(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         if url.path == "/":
             self.send_body(200, "text/html; charset=utf-8", (ROOT / "dashboard.html").read_bytes())
+            return
+        if url.path == "/api/latest":
+            with closing(database()) as db:
+                row = db.execute("SELECT day,pool FROM reports WHERE version=? "
+                                 "ORDER BY day DESC, rowid DESC LIMIT 1", (REPORT_VERSION,)).fetchone()
+            latest = dict(date=row[0], limit=row[1]) if row else None
+            self.send_body(200, "application/json", json.dumps(latest).encode())
             return
         if url.path not in ("/api/report", "/api/stream"):
             self.send_error(404)
@@ -55,14 +131,11 @@ class Dashboard(BaseHTTPRequestHandler):
         if url.path == "/api/stream":
             self.stream_report(day, limit)
             return
-        try:
-            with scan_lock:
-                result = report(day, limit)
-        except Exception as error:
-            self.log_error("Scan failed: %s", error)
-            self.send_body(502, "text/plain", b"Could not load Wikimedia data. Try another date or retry.")
-            return
-        self.send_body(200, "application/json", json.dumps(result).encode())
+        for event, payload in get_scan(day, limit).updates():
+            if event == "report":
+                self.send_body(200, "application/json", json.dumps(payload).encode())
+            elif event == "failed":
+                self.send_body(502, "text/plain", payload.encode())
 
     def stream_report(self, day, limit):
         self.send_response(200)
@@ -75,33 +148,18 @@ class Dashboard(BaseHTTPRequestHandler):
             self.wfile.write(message.encode())
             self.wfile.flush()
 
-        last_stage, last_time = None, 0
-        def progress(stage, count, total, unit):
-            nonlocal last_stage, last_time
-            now = monotonic()
-            if stage != last_stage or count == total or now - last_time >= 0.2:
-                emit("progress", dict(stage=stage, count=count, total=total, unit=unit))
-                last_stage, last_time = stage, now
-
         try:
-            progress("Waiting for scanner", 0, None, "articles")
-            with scan_lock:
-                request_state.progress = progress
-                result = report(day, limit)
-            emit("report", result)
+            for event, payload in get_scan(day, limit).updates():
+                emit(event, payload)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
-        except Exception as error:
-            self.log_error("Scan failed: %s", error)
-            emit("failed", "Could not load Wikimedia data. Check the date and retry.")
-        finally:
-            request_state.progress = None
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--host", default="127.0.0.1", help="Interface to listen on")
     args = parser.parse_args()
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), Dashboard)
-    print(f"Dashboard: http://127.0.0.1:{args.port}", flush=True)
+    server = ThreadingHTTPServer((args.host, args.port), Dashboard)
+    print(f"Dashboard: http://{args.host}:{args.port}", flush=True)
     server.serve_forever()

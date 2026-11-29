@@ -130,25 +130,36 @@ def find_trends(target, limit, agent, cache, dump=None, bulk_history=False, prog
                         progress(f"Loading history for {day}", position, len(histories), "articles")
     if progress:
         progress("Checking article histories", 0, len(candidates), "articles")
-    results = []
-    missing = 0
-    for rank, (title, views) in enumerate(candidates, 1):
-        counts = histories[title]
-        if not bulk_history:
-            history = api_history(title, days, agent)
-            counts = [history[f"{day:%Y%m%d}"] for day in days if f"{day:%Y%m%d}" in history]
-        if progress and (not bulk_history or rank % 1000 == 0 or rank == len(candidates)):
-            progress("Checking article histories", rank, len(candidates), "articles")
-        if len(counts) != BASELINE_DAYS:
-            missing += 1
-            continue
-        baseline = median(counts)
-        excess = views - baseline
-        if views >= 3 * baseline and excess >= 1000:
-            results.append(dict(article=title.replace("_", " "), traffic_rank=rank, views=views,
-                                baseline=baseline, excess_views=excess,
-                                multiplier=views / baseline if baseline else None,
-                                url=f"https://{PROJECT}/wiki/{quote(title, safe='')}"))
+    with closing(sqlite3.connect(cache / "api-history-v1.sqlite")) as history_db:
+        history_db.execute("CREATE TABLE IF NOT EXISTS history(day TEXT, title TEXT, body TEXT, "
+                           "PRIMARY KEY(day,title)) WITHOUT ROWID")
+        results = []
+        missing = 0
+        for rank, (title, views) in enumerate(candidates, 1):
+            counts = histories[title]
+            if not bulk_history:
+                row = history_db.execute("SELECT body FROM history WHERE day=? AND title=?",
+                                         (target.isoformat(), title)).fetchone()
+                if row:
+                    history = json.loads(row[0])
+                else:
+                    history = api_history(title, days, agent)
+                    with history_db:
+                        history_db.execute("INSERT OR REPLACE INTO history VALUES (?,?,?)",
+                                           (target.isoformat(), title, json.dumps(history)))
+                counts = [history[f"{day:%Y%m%d}"] for day in days if f"{day:%Y%m%d}" in history]
+            if progress and (not bulk_history or rank % 1000 == 0 or rank == len(candidates)):
+                progress("Checking article histories", rank, len(candidates), "articles")
+            if len(counts) != BASELINE_DAYS:
+                missing += 1
+                continue
+            baseline = median(counts)
+            excess = views - baseline
+            if views >= 3 * baseline and excess >= 1000:
+                results.append(dict(article=title.replace("_", " "), traffic_rank=rank, views=views,
+                                    baseline=baseline, excess_views=excess,
+                                    multiplier=views / baseline if baseline else None,
+                                    url=f"https://{PROJECT}/wiki/{quote(title, safe='')}"))
     excess_order = sorted(results, key=lambda r: (-r["excess_views"], r["article"]))
     multiplier_order = sorted((r for r in excess_order if r["multiplier"] is not None),
                               key=lambda r: -r["multiplier"])
@@ -173,7 +184,7 @@ def main():
             parser.error("--limit must be a positive integer or all")
         limit = int(args.limit)
     try:
-        report = find_trends(args.date, limit, f"WhatsTrending/0.2 ({args.contact})",
+        report = find_trends(args.date, limit, f"WikiTrends/0.2 ({args.contact})",
                              args.cache, args.dump, args.bulk_history or limit is None)
     except (OSError, ValueError, EOFError, sqlite3.Error) as error:
         parser.exit(1, f"Scan failed for {args.date}: {error}\n")
