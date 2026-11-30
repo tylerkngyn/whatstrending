@@ -1,10 +1,12 @@
 """Serve the local WikiTrends dashboard."""
 import argparse
 import json
+from collections import OrderedDict, deque
 from datetime import date, datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from functools import lru_cache
+from html import escape
 import sqlite3
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -13,6 +15,8 @@ from time import monotonic
 from urllib.parse import parse_qs, quote, urlsplit
 
 from whatstrending import find_trends, request
+from daily import DailyReports
+from subscriptions import MailingList
 
 ROOT = Path(__file__).resolve().parent
 CACHE = Path.home() / ".cache" / "whatstrending"
@@ -30,6 +34,35 @@ def database():
     db.execute("CREATE TABLE IF NOT EXISTS reports(version INTEGER, day TEXT, pool TEXT, "
                "body TEXT, PRIMARY KEY(version,day,pool))")
     return db
+
+
+def daily_report(day, latest=False):
+    comparison = "<=" if latest else "="
+    with closing(database()) as db:
+        row = db.execute(f"SELECT body FROM reports WHERE version=? AND pool='100' AND day {comparison} ? "
+                         "ORDER BY day DESC LIMIT 1", (REPORT_VERSION, day.isoformat())).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+class SignupLimiter:
+    """Bound confirmation-email requests without retaining an unbounded IP history."""
+    def __init__(self):
+        self.lock = Lock()
+        self.clients = OrderedDict()
+
+    def allow(self, address):
+        now = monotonic()
+        with self.lock:
+            attempts = self.clients.pop(address, deque())
+            while attempts and attempts[0] <= now - 600:
+                attempts.popleft()
+            allowed = len(attempts) < 5
+            if allowed:
+                attempts.append(now)
+            self.clients[address] = attempts
+            if len(self.clients) > 4096:
+                self.clients.popitem(last=False)
+            return allowed
 
 
 class Scan:
@@ -119,12 +152,89 @@ def article_summaries(titles):
 
 
 class Dashboard(BaseHTTPRequestHandler):
+    def log_request(self, code="-", size="-"):
+        # Confirmation/unsubscribe tokens and subscriber addresses stay out of access logs.
+        self.log_message('"%s %s %s" %s %s', self.command, urlsplit(self.path).path,
+                         self.request_version, str(code), str(size))
+
     def send_body(self, status, kind, body):
         self.send_response(status)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
         self.end_headers()
         self.wfile.write(body)
+
+    def send_json(self, status, payload):
+        self.send_body(status, "application/json; charset=utf-8", json.dumps(payload).encode())
+
+    def subscription_page(self, status, title, message, token=None):
+        form = (f'<form method="post" action="/unsubscribe"><input type="hidden" name="token" '
+                f'value="{escape(token, quote=True)}"><button>Unsubscribe</button></form>' if token else "")
+        page = f'''<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>{escape(title)} · WikiTrends</title>
+<link rel="stylesheet" href="/site.css"><style>
+body{{margin:0;background:#fafbf9;color:#202824}}h1{{font:normal 2.5rem/1.15 Georgia,serif;margin-top:40px}}
+p{{max-width:65ch;color:#505e55}}button{{font:inherit;padding:8px 14px;background:#264d3c;color:white;
+border:0;border-radius:5px;cursor:pointer}}a{{color:inherit;text-underline-offset:5px}}
+</style></head><body><main><header class="site-header"><strong><a href="/">WikiTrends</a></strong>
+<nav aria-label="Main"><a href="/">Yesterday</a><a href="/explore">Explore</a></nav></header>
+<h1>{escape(title)}</h1><p>{escape(message)}</p>{form}<p><a href="/">Return to the daily report</a></p>
+</main></body></html>'''
+        self.send_body(status, "text/html; charset=utf-8", page.encode())
+
+    def do_POST(self):
+        url = urlsplit(self.path)
+        if url.path not in ("/api/subscribe", "/unsubscribe"):
+            self.send_error(404)
+            return
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 <= size <= 4096:
+                raise ValueError
+        except ValueError:
+            self.send_json(400, dict(message="Request is too large or invalid."))
+            return
+        body = self.rfile.read(size)
+        if url.path == "/unsubscribe":
+            try:
+                token = (parse_qs(url.query).get("token") or
+                         parse_qs(body.decode()).get("token") or [""])[0]
+            except UnicodeDecodeError:
+                token = ""
+            if self.server.mailing_list.unsubscribe(token):
+                self.subscription_page(200, "You’re unsubscribed", "You will no longer receive the daily digest.")
+            else:
+                self.subscription_page(400, "Invalid unsubscribe link", "Please use the unsubscribe link in your email.")
+            return
+        if not self.server.mailing_list.enabled:
+            self.send_json(503, dict(message="Email signup is not available yet."))
+            return
+        origin = self.headers.get("Origin")
+        if origin and (urlsplit(origin).netloc != self.headers.get("Host") or urlsplit(origin).scheme not in ("http", "https")):
+            self.send_json(403, dict(message="Please sign up from the WikiTrends website."))
+            return
+        if self.headers.get_content_type() != "application/json":
+            self.send_json(415, dict(message="Send an email address as JSON."))
+            return
+        if not self.server.signup_limiter.allow(self.client_address[0]):
+            self.send_json(429, dict(message="Too many signup attempts. Please try again in ten minutes."))
+            return
+        try:
+            payload = json.loads(body)
+            if not isinstance(payload, dict) or not isinstance(payload.get("email"), str):
+                raise ValueError("Enter a valid email address.")
+            self.server.mailing_list.subscribe(payload["email"])
+        except (ValueError, UnicodeDecodeError) as error:
+            message = "Enter a valid email address." if isinstance(error, (json.JSONDecodeError, UnicodeDecodeError)) else str(error)
+            self.send_json(400, dict(message=message))
+            return
+        except OSError:
+            self.send_json(503, dict(message="We couldn’t send your confirmation email. Please try again shortly."))
+            return
+        self.send_json(202, dict(message="Check your inbox for a confirmation link. Your daily digest starts after you confirm."))
 
     def do_GET(self):
         url = urlsplit(self.path)
@@ -135,12 +245,29 @@ class Dashboard(BaseHTTPRequestHandler):
         if url.path == "/site.css":
             self.send_body(200, "text/css; charset=utf-8", (ROOT / "site.css").read_bytes())
             return
+        if url.path == "/api/daily":
+            self.send_json(200, self.server.daily.status())
+            return
+        if url.path == "/subscribe/confirm":
+            token = parse_qs(url.query).get("token", [""])[0]
+            if self.server.mailing_list.confirm(token):
+                self.subscription_page(200, "You’re subscribed", "You’ll receive one email when each daily report is ready.")
+            else:
+                self.subscription_page(400, "Confirmation link expired or invalid", "Return to the homepage and sign up again for a new link.")
+            return
+        if url.path == "/unsubscribe":
+            token = parse_qs(url.query).get("token", [""])[0]
+            if self.server.mailing_list.valid_unsubscribe(token):
+                self.subscription_page(200, "Unsubscribe from the daily digest", "Choose Unsubscribe to stop receiving these emails.", token)
+            else:
+                self.subscription_page(400, "Invalid unsubscribe link", "Please use the unsubscribe link in your email.")
+            return
         if url.path in ("/api/yesterday", "/api/yesterday/context"):
             query = parse_qs(url.query)
             try:
-                day = date.fromisoformat(query["date"][0]) if "date" in query else date.today() - timedelta(days=1)
-                if day > datetime.now(timezone.utc).date():
-                    raise ValueError("Date is in the future")
+                day = date.fromisoformat(query["date"][0]) if "date" in query else datetime.now(timezone.utc).date() - timedelta(days=1)
+                if day >= datetime.now(timezone.utc).date():
+                    raise ValueError("Choose a completed UTC day")
             except ValueError:
                 self.send_body(400, "text/plain", b"Choose a valid report date.")
                 return
@@ -214,7 +341,22 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--host", default="127.0.0.1", help="Interface to listen on")
+    parser.add_argument("--cache", type=Path, default=CACHE, help="Persistent report and subscription storage")
+    parser.add_argument("--check-interval", type=int, default=300, help="Seconds between daily report checks")
     args = parser.parse_args()
+    if args.check_interval < 1:
+        parser.error("--check-interval must be positive")
+    CACHE = args.cache
     server = ThreadingHTTPServer((args.host, args.port), Dashboard)
+    server.mailing_list = MailingList(CACHE)
+    server.signup_limiter = SignupLimiter()
+    server.daily = DailyReports(daily_report, get_scan, server.mailing_list, interval=args.check_interval)
+    server.daily.start()
     print(f"Dashboard: http://{args.host}:{args.port}", flush=True)
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.daily.stop()
+        server.server_close()

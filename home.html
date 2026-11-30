@@ -43,7 +43,7 @@ p{color:#505e55}.intro{max-width:65ch}
 <body><main>
 <header class="site-header"><strong><a href="/">WikiTrends</a></strong><nav aria-label="Main"><a href="/" aria-current="page">Yesterday</a><a href="/explore">Explore</a></nav></header>
 <h1>the daily trend report</h1>
-<p id="day"></p>
+<p id="day" tabindex="-1"></p>
 <p id="status" role="status">Loading yesterday’s report…</p>
 <button id="retry" hidden>Retry</button>
 <div id="stage">
@@ -63,6 +63,18 @@ p{color:#505e55}.intro{max-width:65ch}
     <a id="article-link">Read on Wikipedia</a>
   </section>
 </div>
+<section id="newsletter" aria-labelledby="newsletter-title">
+  <h2 id="newsletter-title">The daily report, in your inbox</h2>
+  <p id="signup-help">One email when each daily report is ready. Confirm your address to subscribe. Unsubscribe anytime.</p>
+  <form id="signup-form">
+    <label for="signup-email">Email address</label>
+    <div class="signup-fields">
+      <input id="signup-email" name="email" type="email" autocomplete="email" maxlength="254" placeholder="you@example.com" aria-describedby="signup-help signup-status" required disabled>
+      <button id="signup-submit" type="submit" disabled>Sign up</button>
+    </div>
+    <p id="signup-status" role="status">Checking email signup availability…</p>
+  </form>
+</section>
 </main>
 <script>
 const el = id => document.getElementById(id);
@@ -78,6 +90,10 @@ const percent = new Intl.NumberFormat('en-US', {style: 'percent', maximumFractio
 let circles = [];
 let selected = null;
 let summaries = Promise.resolve({});
+let shownReport = null;
+let loading = false;
+let subscriptionsAvailable = false;
+let signingUp = false;
 
 function pack(radii, width) {
   const placed = [];
@@ -209,7 +225,7 @@ async function openArticle(article, title, button, rank) {
   }
 }
 
-function closeArticle() {
+function closeArticle(restoreFocus = true) {
   if (!selected) return;
   const button = selected;
   selected = null;
@@ -218,14 +234,16 @@ function closeArticle() {
   panel.inert = true;
   for (const circle of circles) circle.button.inert = false;
   layout();
-  button.focus({preventScroll: true});
+  if (restoreFocus) button.focus({preventScroll: true});
 }
-el('back').addEventListener('click', closeArticle);
+el('back').addEventListener('click', () => closeArticle());
 document.addEventListener('keydown', event => {
   if (event.key === 'Escape') closeArticle();
 });
 
 function show(report) {
+  plot.style.height = '';
+  summaries = Promise.resolve({});
   const max = Math.max(1, ...report.articles.map(article => article.views));
   const query = new URLSearchParams({date: report.date});
   circles = report.articles.map((article, index) => {
@@ -255,46 +273,112 @@ function show(report) {
   layout();
   if (circles.length) {
     summaries = fetch('/api/yesterday/context?' + query)
-      .then(response => response.json())
+      .then(response => response.ok ? response.json() : Promise.reject())
       .then(data => data.date === report.date ? data.summaries : {})
       .catch(() => ({}));
   }
 }
 
-function load() {
-  el('retry').hidden = true;
-  el('bubbles').replaceChildren();
-  circles = [];
-  plot.style.height = '';
-  el('status').textContent = 'Loading yesterday’s report…';
-  const yesterday = new Date();
-  yesterday.setDate(yesterday.getDate() - 1);
-  const day = [yesterday.getFullYear(), yesterday.getMonth() + 1, yesterday.getDate()]
-    .map(part => String(part).padStart(2, '0')).join('-');
-  const stream = new EventSource('/api/yesterday?' + new URLSearchParams({date: day}));
-  function failed(message) {
-    stream.close();
-    el('status').textContent = message;
-    el('retry').hidden = false;
-  }
-  stream.addEventListener('date', event => {
-    el('day').textContent = JSON.parse(event.data) + ' · UTC traffic data';
-  });
-  stream.addEventListener('progress', event => {
-    const {stage, count, total, unit} = JSON.parse(event.data);
-    const format = n => number.format(unit === 'bytes' ? n / 1048576 : n);
-    el('status').textContent = stage + ' · ' + format(count) +
-      (total === null ? '' : ' / ' + format(total)) + (unit === 'bytes' ? ' MiB' : ' articles');
-  });
-  stream.addEventListener('report', event => {
-    stream.close();
-    const report = JSON.parse(event.data);
-    el('status').textContent = report.articles.length ? '' : 'No articles qualified for yesterday’s report.';
-    show(report);
-  });
-  stream.addEventListener('failed', event => failed(JSON.parse(event.data)));
-  stream.onerror = () => failed('Could not connect to the report. Try again.');
+function updateSignup(available) {
+  el('signup-email').disabled = !available || signingUp;
+  el('signup-submit').disabled = !available || signingUp;
+  if (!available) el('signup-status').textContent = 'Email signup is not available yet.';
+  else if (!subscriptionsAvailable) el('signup-status').textContent = '';
+  subscriptionsAvailable = available;
 }
+
+function dailyStatus(data) {
+  const messages = [];
+  if (data.message) messages.push(data.message);
+  if (data.updating && data.progress) {
+    const {stage, count, total, unit} = data.progress;
+    const format = n => number.format(unit === 'bytes' ? n / 1048576 : n);
+    messages.push(stage + ' · ' + format(count) +
+      (total === null ? '' : ' / ' + format(total)) + (unit === 'bytes' ? ' MiB' : ' articles'));
+  }
+  if (!messages.length && !shownReport) {
+    messages.push('The daily report is being prepared. This page updates automatically.');
+  } else if (!messages.length && !shownReport.articles.length) {
+    messages.push('No articles qualified for the report on ' + shownReport.date + '.');
+  }
+  return messages.join(' · ');
+}
+
+async function load() {
+  if (loading) return;
+  loading = true;
+  el('retry').hidden = true;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
+  try {
+    const response = await fetch('/api/daily', {cache: 'no-store', signal: controller.signal});
+    if (!response.ok) throw new Error('Could not load report');
+    const data = await response.json();
+    updateSignup(Boolean(data.subscriptions_enabled));
+    el('signup-help').textContent = data.subscriptions_test_mode
+      ? 'Email is in test mode. Use delivered@resend.dev to try signup; Resend simulates delivery.'
+      : 'One email when each daily report is ready. Confirm your address to subscribe. Unsubscribe anytime.';
+    el('signup-email').placeholder = data.subscriptions_test_mode ? 'delivered@resend.dev' : 'you@example.com';
+    if (data.report && (!shownReport || data.report.date > shownReport.date)) {
+      const readingArticle = stage.contains(document.activeElement);
+      closeArticle(false);
+      shownReport = data.report;
+      el('day').textContent = shownReport.date + ' · UTC traffic data';
+      show(shownReport);
+      if (readingArticle) el('day').focus({preventScroll: true});
+    } else if (!shownReport) {
+      el('day').textContent = data.target_date + ' · awaiting UTC traffic data';
+    }
+    el('status').textContent = dailyStatus(data);
+  } catch {
+    el('status').textContent = shownReport
+      ? 'Showing the report for ' + shownReport.date + '. Could not check for updates. Retrying automatically.'
+      : 'Could not connect to the report. Retrying automatically.';
+    el('retry').hidden = false;
+    if (!subscriptionsAvailable) el('signup-status').textContent = 'Email signup is not available right now.';
+  } finally {
+    clearTimeout(timeout);
+    loading = false;
+  }
+}
+
+el('signup-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (!subscriptionsAvailable || signingUp || !event.currentTarget.reportValidity()) return;
+  const email = el('signup-email').value.trim();
+  signingUp = true;
+  updateSignup(subscriptionsAvailable);
+  el('signup-submit').textContent = 'Sending…';
+  el('signup-status').textContent = 'Sending your confirmation email…';
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 45000);
+  try {
+    const response = await fetch('/api/subscribe', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({email}),
+      signal: controller.signal,
+    });
+    const data = await response.json();
+    el('signup-status').textContent = data.message || (response.ok
+      ? 'Check your inbox to confirm your subscription.' : 'Could not subscribe. Please try again.');
+    if (response.ok) el('signup-email').value = '';
+  } catch {
+    el('signup-status').textContent = 'Could not send your confirmation email. Please try again.';
+  } finally {
+    clearTimeout(timeout);
+    signingUp = false;
+    el('signup-submit').textContent = 'Sign up';
+    updateSignup(subscriptionsAvailable);
+  }
+});
+
 el('retry').addEventListener('click', load);
+setInterval(() => {
+  if (!document.hidden) load();
+}, 60000);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) load();
+});
 load();
 </script></body></html>
