@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Condition, Lock
 from time import monotonic
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 from whatstrending import find_trends, request
 
@@ -94,74 +94,28 @@ def get_scan(day, limit):
         return scan
 
 
-CONTEXT_FIELDS = {
-    "P31": "The topic is classified as {}.",
-    "P106": "Their work includes {}.",
-    "P136": "The work is associated with {}.",
-    "P50": "It was written by {}.",
-    "P57": "It was directed by {}.",
-    "P27": "They hold citizenship in {}.",
-    "P641": "The associated sport is {}.",
-    "P17": "The subject is associated with {}.",
-    "P495": "The work originates in {}.",
-    "P123": "It was published by {}.",
-}
-
-
-def wikidata(**params):
-    query = urlencode(dict(action="wbgetentities", format="json", **params))
-    with request(f"https://www.wikidata.org/w/api.php?{query}", AGENT) as response:
-        return json.load(response).get("entities", {})
-
-
 @lru_cache(maxsize=128)
+def article_summary(title):
+    """Use Wikipedia's lead paragraph rather than inferring prose from entity labels."""
+    url = f"https://en.wikipedia.org/api/rest_v1/page/summary/{quote(title, safe='')}"
+    with request(url, AGENT) as response:
+        page = json.load(response)
+    if page.get("type") != "standard":
+        return ""
+    return page.get("extract", "").strip()
+
+
 def article_summaries(titles):
-    if not titles:
-        return {}
-    entities = wikidata(sites="enwiki", titles="|".join(titles), props="sitelinks|claims", sitefilter="enwiki")
-    facts = {}
-    for entity in entities.values():
-        title = entity.get("sitelinks", {}).get("enwiki", {}).get("title")
-        if not title:
+    summaries = {}
+    for title in titles:
+        try:
+            summary = article_summary(title)
+        except (OSError, ValueError):
+            # A missing article or unavailable summary should not hide other topics.
             continue
-        fields = {}
-        for prop in CONTEXT_FIELDS:
-            ids = []
-            for claim in entity.get("claims", {}).get(prop, []):
-                if claim.get("rank") == "deprecated":
-                    continue
-                value = claim["mainsnak"].get("datavalue", {}).get("value", {})
-                if isinstance(value, dict) and value.get("id") and value["id"] not in ids:
-                    ids.append(value["id"])
-            if ids:
-                fields[prop] = ids[:2]
-        facts[title.replace(" ", "_")] = fields
-    ids = sorted({ident for fields in facts.values() for values in fields.values() for ident in values})
-    labels = {}
-    for start in range(0, len(ids), 50):
-        batch = wikidata(ids="|".join(ids[start:start + 50]), props="labels", languages="en")
-        labels.update({ident: entity.get("labels", {}).get("en", {}).get("value")
-                       for ident, entity in batch.items()})
-    result = {}
-    for title, fields in facts.items():
-        lines = []
-        for prop, ids in fields.items():
-            names = [labels[ident] for ident in ids if labels.get(ident)]
-            if names:
-                if prop == "P31" and fields[prop] == ["Q5"]:
-                    continue
-                lines.append(CONTEXT_FIELDS[prop].format(" and ".join(names)))
-        if "P106" in fields and fields.get("P31") == ["Q5"]:
-            occupations = [labels[item] for item in fields["P106"] if labels.get(item)]
-            if occupations:
-                name = title.replace("_", " ").split(" (", 1)[0]
-                article = "an" if occupations[0][0].lower() in "aeiou" else "a"
-                lines[0] = f"{name} is {article} {' and '.join(occupations)}."
-                if occupations == ["professional wrestler"]:
-                    lines = [line for line in lines if line != "The associated sport is professional wrestling."]
-        if lines:
-            result[title] = " ".join(lines[:4])
-    return result
+        if summary:
+            summaries[title] = summary
+    return summaries
 
 
 class Dashboard(BaseHTTPRequestHandler):
@@ -177,6 +131,9 @@ class Dashboard(BaseHTTPRequestHandler):
         if url.path in ("/", "/explore", "/explore/"):
             page = "home.html" if url.path == "/" else "dashboard.html"
             self.send_body(200, "text/html; charset=utf-8", (ROOT / page).read_bytes())
+            return
+        if url.path == "/site.css":
+            self.send_body(200, "text/css; charset=utf-8", (ROOT / "site.css").read_bytes())
             return
         if url.path in ("/api/yesterday", "/api/yesterday/context"):
             query = parse_qs(url.query)

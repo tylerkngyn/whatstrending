@@ -25,3 +25,5 @@ With a numeric limit, the CLI fetches one user-pageview history per candidate fr
 ## Web dashboard
 
 Run `python webapp.py` and open http://127.0.0.1:8765 in your browser. Choose a completed UTC date and a positive traffic limit (or `all` for bulk history). Completed reports and article histories are saved in SQLite under ~/.cache/whatstrending. The dashboard opens the newest saved date. Visitors to the same running server share scans and progress, even if the original visitor disconnects. Larger numeric limits reuse histories for the same date. To serve trusted LAN devices, run python webapp.py --host 0.0.0.0 and open the server computer's LAN address on port 8765. Use persistent storage when hosting.
+
+The homepage shows the daily top ten trends as interactive traffic bubbles. Article background comes from Wikipedia’s introductory summaries and links to the source article. These summaries describe the topic as it is documented now, rather than its state on the report date.
