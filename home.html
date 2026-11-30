@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Yesterday · WikiTrends</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#fafbf9;color:#202824;font:16px/1.55 system-ui,sans-serif}
+main{width:min(1040px,92%);margin:48px auto}header,nav{display:flex;align-items:center;gap:18px}
+header{justify-content:space-between;border-bottom:1px solid #cdd3cf;padding-bottom:14px}
+a{color:inherit;text-underline-offset:5px}header a{text-decoration:none}header a[aria-current]{text-decoration:underline}
+h1,h2{font-family:Georgia,serif;font-weight:400}h1{font-size:clamp(2.5rem,7vw,4.5rem);line-height:1.05;letter-spacing:-.055em;margin:40px 0 12px}h2{font-size:1.5rem;margin:0}
+p{color:#505e55}.intro{max-width:65ch}
+
+#bubbles{position:relative;margin:20px auto 0}
+.bubble{position:absolute;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;
+  width:var(--size);height:var(--size);padding:0;border:0;border-radius:50%;container-type:inline-size;
+  background:var(--color);color:#18231e;font:inherit;text-align:center;cursor:pointer;
+  translate:var(--dx,0px) var(--dy,0px);scale:1;
+  transition:translate .26s ease-out,scale .24s ease-out,left .52s ease,top .52s ease,
+    width .52s ease,height .52s ease,opacity .34s ease,filter .24s ease,box-shadow .24s ease}
+.bubble:not(.selected):is(:hover,:focus-visible){z-index:2;scale:1.06;filter:saturate(1.55);
+  box-shadow:0 0 0 4px color-mix(in srgb,var(--color) 75%,#244035),0 8px 22px #253d3138}
+.bubble:focus-visible{outline:2px solid #253d31;outline-offset:5px}
+.bubble-name{width:77%;font:650 calc(var(--title-scale, .089) * 100cqw)/1.12 system-ui,sans-serif;
+  overflow-wrap:anywhere;text-wrap:balance}
+.bubble-change,.bubble-rank{font-size:clamp(.6rem,7cqw,.84rem);font-weight:700;font-variant-numeric:tabular-nums}
+#retry,.close{font:inherit;padding:7px 13px;border:1px solid #cdd3cf;border-radius:5px;background:white;color:inherit;cursor:pointer}
+#stage{position:relative}
+#article{position:absolute;top:24px;left:46%;right:0;opacity:0;transform:translateX(16px);
+  transition:opacity .38s ease,transform .38s ease;pointer-events:none;visibility:hidden}
+#stage.focused #article{opacity:1;transform:none;pointer-events:auto;visibility:visible}
+#stage.focused .bubble:not(.selected){opacity:0;pointer-events:none}
+.bubble.selected{z-index:1;cursor:default}
+#article h2{font-size:clamp(1.65rem,5vw,2.7rem);line-height:1.12;margin-top:20px}
+#context{white-space:pre-line}#article-link{display:inline-block;margin-top:8px}
+#stats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 16px;margin:20px 0}
+#stats div{border-top:1px solid #cdd3cf;padding:8px 0}
+#stats dt{color:#505e55;font-size:.82rem}#stats dd{margin:2px 0 0;font-weight:650;font-variant-numeric:tabular-nums}
+@media(max-width:640px){main{margin:24px auto}#article{position:relative;inset:auto;display:none}#stage.focused #article{display:block}}
+@media(prefers-reduced-motion:reduce){.bubble,#article{translate:none;transition:none}.bubble:not(.selected):is(:hover,:focus-visible){scale:1}}
+</style>
+</head>
+<body><main>
+<header><strong><a href="/">WikiTrends</a></strong><nav aria-label="Main"><a href="/" aria-current="page">Yesterday</a><a href="/explore">Explore</a></nav></header>
+<h1>the daily trend report</h1>
+<p id="day"></p>
+<p id="status" role="status">Loading yesterday’s report…</p>
+<button id="retry" hidden>Retry</button>
+<div id="stage">
+  <div id="bubbles" aria-label="Traffic bubbles"></div>
+  <section id="article" aria-labelledby="article-title" inert>
+    <button class="close" id="back">Return</button>
+    <h2 id="article-title"></h2>
+    <dl id="stats">
+      <div><dt>Total views</dt><dd id="total-views"></dd></div>
+      <div><dt>28-day daily median</dt><dd id="median-views"></dd></div>
+      <div><dt>Extra views</dt><dd id="extra-views"></dd></div>
+      <div><dt>Above median</dt><dd id="above-median"></dd></div>
+      <div><dt>Spike rank</dt><dd id="spike-rank"></dd></div>
+      <div><dt>Daily traffic rank</dt><dd id="traffic-rank"></dd></div>
+    </dl>
+    <p id="context" role="status"></p>
+    <a id="article-link">Read on Wikipedia</a>
+  </section>
+</div>
+</main>
+<script>
+const el = id => document.getElementById(id);
+const number = new Intl.NumberFormat('en-US', {maximumFractionDigits: 1});
+const colors = ['#b7dbc4','#f5ce9d','#bcd3f4','#e0c7ef','#f1bfc2','#b1dfdc','#ece1a9','#d3ccef','#c1daab','#edc8b6'];
+
+const plot = el('bubbles');
+const panel = el('article');
+const stage = el('stage');
+const compact = matchMedia('(max-width: 640px)');
+const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+const percent = new Intl.NumberFormat('en-US', {style: 'percent', maximumFractionDigits: 1});
+let circles = [];
+let selected = null;
+let summaries = Promise.resolve({});
+
+function pack(radii, width) {
+  const placed = [];
+  const middle = width / 2;
+  const gap = 13;
+  for (const radius of radii) {
+    const border = radius + gap;
+    const bottom = Math.max(0, ...placed.map(circle => circle.y + circle.radius));
+    let best = {x: middle, y: bottom + border, radius};
+    let distance = Math.hypot(best.x - middle, best.y);
+    for (let y = -bottom - border; y <= bottom + border; y += 5) {
+      for (let x = border; x <= width - border; x += 5) {
+        const score = Math.hypot((x - middle) * .85, y);
+        if (score >= distance) continue;
+        if (placed.some(circle => Math.hypot(circle.x - x, circle.y - y) < circle.radius + border)) continue;
+        best = {x, y, radius};
+        distance = score;
+      }
+    }
+    placed.push(best);
+  }
+  return placed;
+}
+
+function layout() {
+  if (!circles.length) return;
+  const width = plot.clientWidth;
+  const maxRadius = Math.min(132, Math.max(73, width * .22));
+  const minRadius = 49;
+  const radii = circles.map(circle => Math.sqrt(minRadius ** 2 + (maxRadius ** 2 - minRadius ** 2) * circle.share));
+  if (selected) {
+    const size = Math.min(292, width * (compact.matches ? .75 : .4));
+    selected.style.left = (width * (compact.matches ? .5 : .22) - size / 2) + 'px';
+    selected.style.top = '12px';
+    selected.style.setProperty('--size', size + 'px');
+    plot.style.height = Math.max(size + 24, compact.matches ? 0 : panel.offsetHeight + 48) + 'px';
+    return;
+  }
+  const packed = pack(radii, width);
+  const top = Math.min(...packed.map(circle => circle.y - circle.radius));
+  const bottom = Math.max(...packed.map(circle => circle.y + circle.radius));
+  plot.style.height = (bottom - top + 24) + 'px';
+  for (const [index, circle] of circles.entries()) {
+    const point = packed[index];
+    circle.x = point.x;
+    circle.y = point.y - top + 12;
+    circle.radius = point.radius;
+    circle.button.style.left = (circle.x - circle.radius) + 'px';
+    circle.button.style.top = (circle.y - circle.radius) + 'px';
+    circle.button.style.setProperty('--size', 2 * circle.radius + 'px');
+  }
+}
+
+new ResizeObserver(entries => {
+  const width = entries[0].contentRect.width;
+  if (width === plot.layoutWidth) return;
+  plot.layoutWidth = width;
+  layout();
+}).observe(plot);
+
+// Fit the entire title inside the circle as its diameter changes.
+const fitLabels = new ResizeObserver(entries => {
+  for (const {target, contentRect} of entries) {
+    const name = target.querySelector('.bubble-name');
+    const diameter = contentRect.width;
+    if (!diameter) continue;
+    let low = 0;
+    let high = Math.min(.105, 25 / diameter);
+    for (let step = 0; step < 8; step++) {
+      const size = (low + high) / 2;
+      name.style.setProperty('--title-scale', size);
+      if (name.getBoundingClientRect().height > diameter * .43) high = size;
+      else low = size;
+    }
+    name.style.setProperty('--title-scale', low);
+  }
+});
+
+function moveBubbles(event) {
+  if (selected) return;
+  const bounds = plot.getBoundingClientRect();
+  for (const circle of circles) {
+    const x = event ? circle.x - (event.clientX - bounds.left) : 0;
+    const y = event ? circle.y - (event.clientY - bounds.top) : 0;
+    const distance = Math.hypot(x, y);
+    const reach = circle.radius + 65;
+    const nudge = event && distance && !reducedMotion.matches && event.pointerType === 'mouse'
+      ? Math.max(0, 1 - distance / reach) * 11 / distance : 0;
+    circle.button.style.setProperty('--dx', x * nudge + 'px');
+    circle.button.style.setProperty('--dy', y * nudge + 'px');
+  }
+}
+let pointerFrame;
+plot.addEventListener('pointermove', event => {
+  cancelAnimationFrame(pointerFrame);
+  pointerFrame = requestAnimationFrame(() => moveBubbles(event));
+});
+plot.addEventListener('pointerleave', () => {
+  cancelAnimationFrame(pointerFrame);
+  moveBubbles();
+});
+
+async function openArticle(article, title, button, rank) {
+  if (selected) return;
+  moveBubbles();
+  selected = button;
+  button.classList.add('selected');
+  for (const circle of circles) circle.button.inert = true;
+  stage.classList.add('focused');
+  panel.inert = false;
+  el('article-title').textContent = article.article;
+  el('total-views').textContent = number.format(article.views);
+  el('median-views').textContent = number.format(article.baseline);
+  el('extra-views').textContent = '+' + number.format(article.excess_views);
+  el('above-median').textContent = article.baseline > 0
+    ? '+' + percent.format(article.excess_views / article.baseline) : 'Zero median';
+  el('spike-rank').textContent = '#' + rank;
+  el('traffic-rank').textContent = '#' + article.traffic_rank;
+  el('article-link').href = article.url;
+  el('context').textContent = 'Loading article background…';
+  layout();
+  el('back').focus({preventScroll: true});
+  stage.scrollIntoView({block: 'nearest', behavior: reducedMotion.matches ? 'instant' : 'smooth'});
+  const context = await summaries;
+  if (selected === button) {
+    el('context').textContent = Object.hasOwn(context, title)
+      ? context[title] : 'Article background is unavailable.';
+    layout();
+  }
+}
+
+function closeArticle() {
+  if (!selected) return;
+  const button = selected;
+  selected = null;
+  button.classList.remove('selected');
+  stage.classList.remove('focused');
+  panel.inert = true;
+  for (const circle of circles) circle.button.inert = false;
+  layout();
+  button.focus({preventScroll: true});
+}
+el('back').addEventListener('click', closeArticle);
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape') closeArticle();
+});
+
+function show(report) {
+  const max = Math.max(1, ...report.articles.map(article => article.views));
+  const query = new URLSearchParams({date: report.date});
+  circles = report.articles.map((article, index) => {
+    const title = decodeURIComponent(new URL(article.url).pathname.slice(6));
+    query.append('title', title);
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'bubble';
+    button.style.setProperty('--color', colors[index]);
+    button.setAttribute('aria-controls', 'article');
+    const rank = document.createElement('span');
+    rank.className = 'bubble-rank';
+    rank.textContent = '#' + (index + 1);
+    const name = document.createElement('span');
+    name.className = 'bubble-name';
+    name.textContent = article.article;
+    const change = document.createElement('span');
+    change.className = 'bubble-change';
+    change.textContent = number.format(article.views) + ' views';
+    button.append(rank, name, change);
+    button.addEventListener('click', () => openArticle(article, title, button, index + 1));
+    return {button, share: article.views / max};
+  });
+  fitLabels.disconnect();
+  plot.replaceChildren(...circles.map(circle => circle.button));
+  for (const circle of circles) fitLabels.observe(circle.button);
+  layout();
+  if (circles.length) {
+    summaries = fetch('/api/yesterday/context?' + query)
+      .then(response => response.json())
+      .then(data => data.date === report.date ? data.summaries : {})
+      .catch(() => ({}));
+  }
+}
+
+function load() {
+  el('retry').hidden = true;
+  el('bubbles').replaceChildren();
+  circles = [];
+  plot.style.height = '';
+  el('status').textContent = 'Loading yesterday’s report…';
+  const yesterday = new Date();
+  yesterday.setDate(yesterday.getDate() - 1);
+  const day = [yesterday.getFullYear(), yesterday.getMonth() + 1, yesterday.getDate()]
+    .map(part => String(part).padStart(2, '0')).join('-');
+  const stream = new EventSource('/api/yesterday?' + new URLSearchParams({date: day}));
+  function failed(message) {
+    stream.close();
+    el('status').textContent = message;
+    el('retry').hidden = false;
+  }
+  stream.addEventListener('date', event => {
+    el('day').textContent = JSON.parse(event.data) + ' · UTC traffic data';
+  });
+  stream.addEventListener('progress', event => {
+    const {stage, count, total, unit} = JSON.parse(event.data);
+    const format = n => number.format(unit === 'bytes' ? n / 1048576 : n);
+    el('status').textContent = stage + ' · ' + format(count) +
+      (total === null ? '' : ' / ' + format(total)) + (unit === 'bytes' ? ' MiB' : ' articles');
+  });
+  stream.addEventListener('report', event => {
+    stream.close();
+    const report = JSON.parse(event.data);
+    el('status').textContent = report.articles.length ? '' : 'No articles qualified for yesterday’s report.';
+    show(report);
+  });
+  stream.addEventListener('failed', event => failed(JSON.parse(event.data)));
+  stream.onerror = () => failed('Could not connect to the report. Try again.');
+}
+el('retry').addEventListener('click', load);
+load();
+</script></body></html>
